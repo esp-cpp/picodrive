@@ -3240,7 +3240,8 @@ static void emit_branch_linkage_code(SH2 *sh2, struct block_desc *block, int tca
       tmp = rcache_get_tmp_arg(0);
       emith_move_r_imm(tmp, links[u].pc & ~1);
       rcache_free_tmp(tmp);
-      emith_jump(target);
+      // (linking overwrites the stub with a far jump: keep it that long)
+      emith_jump_patchable(target);
     }
   }
 }
@@ -5990,11 +5991,25 @@ int sh2_drc_init(SH2 *sh2)
     emith_update_cache();
 
     i = tcache_ptr - tcache;
+#if defined(__riscv)
+    // the small rings (the data arrays' code) right after the utils, the
+    // main ring after them: the utils are in direct call range (+/- 1 MB)
+    // of all of the small rings and the start of the main one
+    {
+      u8 *p = tcache_ptr;
+      for (int j = 1; j < ARRAY_SIZE(tcache_ring); j++) {
+        RING_INIT(&tcache_ring[j], p, tcache_sizes[j]);
+        p += tcache_sizes[j];
+      }
+      RING_INIT(&tcache_ring[0], p, tcache_sizes[0] - i);
+    }
+#else
     RING_INIT(&tcache_ring[0], tcache_ptr, tcache_sizes[0] - i);
     for (i = 1; i < ARRAY_SIZE(tcache_ring); i++) {
       RING_INIT(&tcache_ring[i], tcache_ring[i-1].base + tcache_ring[i-1].size,
                   tcache_sizes[i]);
     }
+#endif
 
 #if (DRC_DEBUG & 4)
     for (i = 0; i < ARRAY_SIZE(block_tables); i++)

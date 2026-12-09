@@ -75,7 +75,7 @@
                 _CB(imm,4,1,1)|_CB(imm,1,11,0), op)
 #define R5_J_INSN(op, rd, imm) \
 	R5_INSN(_CB(imm,1,20,6)|_CB(imm,6,5,0), _CB(imm,4,1,1)|_CB(imm,1,11,0),\
-		_CB(imm,8,12,0), rd, op)
+		_, _CB(imm,8,12,0), rd, op)
 
 // opcode
 enum { OP_LUI=0x37, OP_AUIPC=0x17, OP_JAL=0x6f, // 20-bit immediate
@@ -268,17 +268,140 @@ enum { F2_ALT=0x20, F2_MULDIV=0x01 };
 #define R5_ASRW_IMM(rd, rs, bits)	(R5_ASR_IMM(rd, rs, bits)^R5_OP32)
 
 // XXX: tcache_ptr type for SVP and SH2 compilers differs..
+// (as halfwords: with compressed insns a 32 bit insn may be 2 byte aligned)
 #define EMIT_PTR(ptr, x) \
 	do { \
-		*(u32 *)(ptr) = x; \
+		u32 x_ = (x); \
+		((u16 *)(ptr))[0] = x_; \
+		((u16 *)(ptr))[1] = x_ >> 16; \
 		ptr = (void *)((u8 *)(ptr) + sizeof(u32)); \
 	} while (0)
 
-#define EMIT(op) \
+// an insn as emitted, which may be patched later: never compressed
+#define EMIT32(op) \
 	do { \
 		EMIT_PTR(tcache_ptr, op); \
 		COUNT_OP; \
 	} while (0)
+
+static inline u32 emith_insn_at(const void *p)
+{
+	const u16 *h = p;
+	return h[0] | ((u32)h[1] << 16);
+}
+// length of the insn at p, 2 if compressed
+#define emith_insn_len(p)	((*(const u16 *)(p) & 3) == 3 ? 4 : 2)
+
+#if defined(__riscv_compressed) && !defined(DRC_NO_RVC)
+// RVC (the C extension's Zca): the 16 bit forms of the plain integer insns
+// (ALU, LUI, LW/SW), for a smaller footprint in the host's instruction cache.
+// Control flow, AUIPC and the other loads/stores are always emitted in full,
+// since the patching code relies on that. 0 if there is no 16 bit form.
+static u32 rvc_compress(u32 w)
+{
+	u32 op = w & 0x7f, rd = (w >> 7) & 31, f3 = (w >> 12) & 7;
+	u32 rs1 = (w >> 15) & 31, rs2 = (w >> 20) & 31, f7 = w >> 25;
+	s32 imm = (s32)w >> 20;		// I-type immediate
+#define RVC_P(r)	((r) >= 8 && (r) <= 15)	// x8..x15, the 3 bit fields
+#define RVC_I6(v)	((v) >= -32 && (v) < 32)
+#define RVC_CI(f3,i,r,q) (((f3)<<13)|(((i)>>5&1)<<12)|((r)<<7)|(((i)&31)<<2)|(q))
+
+	switch (op) {
+	case OP_IMM:
+		switch (f3) {
+		case F1_ADD:
+			if (rd == 0)
+				return 0;	// (nop and hints)
+			if (imm == 0 && rs1)	// mv rd, rs -> c.mv
+				return (4<<13)|(rd<<7)|(rs1<<2)|2;
+			if (rs1 == 0 && RVC_I6(imm))	// li -> c.li
+				return RVC_CI(2, imm, rd, 1);
+			if (rs1 == rd && imm && RVC_I6(imm))	// c.addi
+				return RVC_CI(0, imm, rd, 1);
+			return 0;
+		case F1_SL:
+			if (rd && rd == rs1 && f7 == 0 && rs2)	// c.slli
+				return RVC_CI(0, rs2, rd, 2);
+			return 0;
+		case F1_SR:
+			if (RVC_P(rd) && rd == rs1 && rs2 && (f7 == 0 || f7 == F2_ALT))
+				return (4<<13)|((f7 ? 1:0)<<10)|((rd-8)<<7)|(rs2<<2)|1;
+			return 0;
+		case F1_AND:
+			if (RVC_P(rd) && rd == rs1 && RVC_I6(imm))	// c.andi
+				return (4<<13)|((imm>>5&1)<<12)|(2<<10)|((rd-8)<<7)|((imm&31)<<2)|1;
+			return 0;
+		}
+		return 0;
+	case OP_REG:
+		if (f7 == 0 && f3 == F1_ADD && rd) {
+			if (rs1 == 0 && rs2)		// add rd, x0, rs -> c.mv
+				return (4<<13)|(rd<<7)|(rs2<<2)|2;
+			if (rs1 == rd && rs2)		// c.add
+				return (4<<13)|(1<<12)|(rd<<7)|(rs2<<2)|2;
+			if (rs2 == rd && rs1)		// (commutative)
+				return (4<<13)|(1<<12)|(rd<<7)|(rs1<<2)|2;
+			return 0;
+		}
+		if (RVC_P(rd) && (f7 == 0 || (f7 == F2_ALT && f3 == F1_ADD))) {
+			u32 f2;
+			switch (f3) {
+			case F1_ADD: if (!f7) return 0; f2 = 0; break; // c.sub
+			case F1_XOR: f2 = 1; break;
+			case F1_OR:  f2 = 2; break;
+			case F1_AND: f2 = 3; break;
+			default: return 0;
+			}
+			if (rs1 == rd && RVC_P(rs2))
+				return (4<<13)|(3<<10)|((rd-8)<<7)|(f2<<5)|((rs2-8)<<2)|1;
+			if (f2 && rs2 == rd && RVC_P(rs1))	// (commutative)
+				return (4<<13)|(3<<10)|((rd-8)<<7)|(f2<<5)|((rs1-8)<<2)|1;
+		}
+		return 0;
+	case OP_LUI: {
+		s32 i = (s32)w >> 12;		// sign extended 20 bit immediate
+		if (rd && rd != SP && i && RVC_I6(i))	// c.lui
+			return RVC_CI(3, i, rd, 1);
+		return 0;
+	}
+	case OP_LD:
+		if (f3 != F1_W)
+			return 0;
+		if (rs1 == SP && rd && imm >= 0 && imm < 256 && !(imm & 3))	// c.lwsp
+			return (2<<13)|((imm>>5&1)<<12)|(rd<<7)|((imm>>2&7)<<4)|((imm>>6&3)<<2)|2;
+		if (RVC_P(rd) && RVC_P(rs1) && imm >= 0 && imm < 128 && !(imm & 3))	// c.lw
+			return (2<<13)|((imm>>3&7)<<10)|((rs1-8)<<7)|((imm>>2&1)<<6)|((imm>>6&1)<<5)|((rd-8)<<2);
+		return 0;
+	case OP_ST: {
+		s32 i = (s32)(((w >> 25) << 5) | ((w >> 7) & 31)) << 20 >> 20;
+		if (f3 != F1_W)
+			return 0;
+		if (rs1 == SP && i >= 0 && i < 256 && !(i & 3))	// c.swsp
+			return (6<<13)|((i>>2&15)<<9)|((i>>6&3)<<7)|(rs2<<2)|2;
+		if (RVC_P(rs2) && RVC_P(rs1) && i >= 0 && i < 128 && !(i & 3))	// c.sw
+			return (6<<13)|((i>>3&7)<<10)|((rs1-8)<<7)|((i>>2&1)<<6)|((i>>6&1)<<5)|((rs2-8)<<2);
+		return 0;
+	}
+	}
+	return 0;
+#undef RVC_P
+#undef RVC_I6
+#undef RVC_CI
+}
+
+#define EMIT(op) \
+	do { \
+		u32 op_ = (op), c_ = rvc_compress(op_); \
+		if (c_) { \
+			*(u16 *)tcache_ptr = c_; \
+			tcache_ptr = (void *)((u8 *)tcache_ptr + 2); \
+			COUNT_OP; \
+		} else \
+			EMIT32(op_); \
+	} while (0)
+#else
+#define EMIT(op)	EMIT32(op)
+#endif
 
 // if-then-else conditional execution helpers
 #define JMP_POS(ptr) { \
@@ -739,10 +862,10 @@ static void emith_move_ptr_imm(int r, uintptr_t imm)
 	emith_move_imm(r, (u32)(imm))
 
 #define emith_move_r_imm_s8_patchable(r, imm) \
-	EMIT(R5_ADD_IMM(r, Z0, (s8)(imm)))
+	EMIT32(R5_ADD_IMM(r, Z0, (s8)(imm)))
 #define emith_move_r_imm_s8_patch(ptr, imm) do { \
-	u32 *ptr_ = (u32 *)ptr; \
-	EMIT_PTR(ptr_, (*ptr_ & 0x000fffff) | ((u16)(s8)(imm)<<20)); \
+	u8 *ptr_ = (u8 *)ptr; \
+	EMIT_PTR(ptr_, (emith_insn_at(ptr_) & 0x000fffff) | ((u16)(s8)(imm)<<20)); \
 } while (0)
 
 // arithmetic/logical, immediate - R5 always takes a signed 12 bit immediate
@@ -1256,14 +1379,22 @@ static int emith_cond_check(int cond, int *r, int *s)
 	return b;
 }
 
-// NB: R5 unconditional jumps have only +/- 1MB range, hence use reg jumps
-#define emith_jump(target) do { \
+// NB: R5 unconditional jumps have only +/- 1MB range, hence reg jumps where
+// a target may be farther (the patchable ones: linking may move the target)
+#define emith_jal_inrange(target) \
+	((intptr_t)((u8 *)(target) - (u8 *)tcache_ptr) >= -0x100000 && \
+	 (intptr_t)((u8 *)(target) - (u8 *)tcache_ptr) <   0x100000)
+#define emith_jump_patchable(target) do { \
 	uintptr_t target_ = (uintptr_t)(target) - (uintptr_t)tcache_ptr; \
 	EMIT(R5_MOVA_IMM(AT, target_ + _CB(target_,1,11,12))); \
 	EMIT(R5_JR(AT, target_));  \
 } while (0)
-#define emith_jump_patchable(target) \
-	emith_jump(target)
+#define emith_jump(target) do { \
+	if (emith_jal_inrange(target)) \
+		EMIT(R5_J((u8 *)(target) - (u8 *)tcache_ptr)); \
+	else \
+		emith_jump_patchable(target); \
+} while (0)
 
 // NB: R5 conditional branches have only +/- 4KB range
 #define emith_jump_cond(cond, target) do { \
@@ -1280,15 +1411,17 @@ static int emith_cond_check(int cond, int *r, int *s)
 
 // NB: returns position of patch for cache maintenance
 #define emith_jump_patch(ptr, target, pos) do { \
-	u32 *ptr_ = (u32 *)ptr; /* must skip condition check code */ \
-	while ((*ptr_&0x77) != OP_BCOND && (*ptr_&0x77) != OP_AUIPC) ptr_ ++; \
-	if ((*ptr_&0x77) == OP_BCOND) { \
-		u32 *p_ = ptr_, disp_ = (u8 *)target - (u8 *)ptr_; \
-		u32 f1_ = _CB(*ptr_,3,12,0); \
-		u32 r_ = _CB(*ptr_,5,15,0), s_ = _CB(*ptr_,5,20,0); \
+	u8 *ptr_ = (u8 *)ptr; /* must skip condition check code */ \
+	while ((emith_insn_at(ptr_)&0x77) != OP_BCOND && \
+	       (emith_insn_at(ptr_)&0x77) != OP_AUIPC) ptr_ += emith_insn_len(ptr_); \
+	if ((emith_insn_at(ptr_)&0x77) == OP_BCOND) { \
+		u8 *p_ = ptr_; u32 i_ = emith_insn_at(ptr_); \
+		u32 disp_ = (u8 *)target - (u8 *)ptr_; \
+		u32 f1_ = _CB(i_,3,12,0); \
+		u32 r_ = _CB(i_,5,15,0), s_ = _CB(i_,5,20,0); \
 		EMIT_PTR(p_, R5_BCOND(f1_, r_, s_, disp_ & 0x00001fff)); \
 	} else { \
-		u32 *p_ = ptr_; \
+		u8 *p_ = ptr_; \
 		uintptr_t target_ = (uintptr_t)(target) - (uintptr_t)ptr_; \
 		EMIT_PTR(p_, R5_MOVA_IMM(AT, target_ + _CB(target_,1,11,12))); \
 		EMIT_PTR(p_, R5_JR(AT, target_));  \
@@ -1302,7 +1435,7 @@ static int emith_cond_check(int cond, int *r, int *s)
 #define emith_jump_patch_size() 8
 
 #define emith_jump_at(ptr, target) do { \
-	u32 *ptr_ = (u32 *)ptr; \
+	u8 *ptr_ = (u8 *)ptr; \
 	uintptr_t target_ = (uintptr_t)(target) - (uintptr_t)ptr_; \
 	EMIT_PTR(ptr_, R5_MOVA_IMM(AT, target_ + _CB(target_,1,11,12))); \
 	EMIT_PTR(ptr_, R5_JR(AT, target_));  \
@@ -1319,8 +1452,12 @@ static int emith_cond_check(int cond, int *r, int *s)
 
 #define emith_call(target) do { \
 	uintptr_t target_ = (uintptr_t)(target) - (uintptr_t)tcache_ptr; \
-	EMIT(R5_MOVA_IMM(AT, target_ + _CB(target_,1,11,12))); \
-	EMIT(R5_JALR(LR, AT, target_));  \
+	if (emith_jal_inrange(target)) \
+		EMIT(R5_JAL(LR, target_)); \
+	else { \
+		EMIT(R5_MOVA_IMM(AT, target_ + _CB(target_,1,11,12))); \
+		EMIT(R5_JALR(LR, AT, target_));  \
+	} \
 } while (0)
 #define emith_call_cond(cond, target) \
 	emith_call(target)
@@ -1403,12 +1540,16 @@ static int emith_cond_check(int cond, int *r, int *s)
 } while (0)
 
 // NB: assumes a is in arg0, tab, func and mask are temp
+// (the map entry is ptr>>1 with the handler flag on top: func+func's carry,
+// i.e. the top bit, is the flag, for the following DCOND_CS/CC check)
 #define emith_sh2_rcall(a, tab, func, mask) do { \
 	emith_lsr(mask, a, SH2_READ_SHIFT); \
 	emith_add_r_r_r_lsl_ptr(tab, tab, mask, PTR_SCALE+1); \
 	emith_read_r_r_offs_ptr(func, tab, 0); \
 	emith_read_r_r_offs(mask, tab, PTR_SIZE); \
-	emith_addf_r_r_r_ptr(func, func, func); \
+	EMIT(R5_LSRW_IMM(FC, func, 31)); \
+	emith_add_r_r_r_ptr(func, func, func); \
+	emith_cmp_rs = emith_cmp_rt = -1; /* (the flags are FC's now) */ \
 } while (0)
 
 // NB: assumes a, val are in arg0 and arg1, tab and func are temp
