@@ -1706,12 +1706,60 @@ static int emith_cond_check(int cond, int *r, int *s)
 #define emith_invert_cond(cond) \
 	((cond) ^ 1)
 
-static void emith_clr_t_cond(int sr)
+// T pending as a condition: only from a compare to the conditional branch
+// right after it (the compiler sets emith_t_defer then); the branch tests the
+// condition directly and sets T in SR on each path. Anything else needing T
+// syncs it to SR first. The condition is on the emulated flags only (FNZ, FC,
+// FV; the register cache never touches those): a compare of registers (which
+// cleaning the cache before the branch may move) has its result put in FC.
+static int tcond = -1;
+static int emith_t_defer;
+
+#define emith_clr_t_cond(sr)	((void)(sr))	// (emith_set_t_cond clears T)
+
+static void emith_set_t_cond_sr(int sr, int cond);
+
+// T as FC (DCOND_LO) or !FC (DCOND_HS) from the pending compare; -1 if none
+static int emith_t_cond_to_fc(int cond)
 {
-  emith_bic_r_imm(sr, T);
+  int b, r, s;
+
+  b = emith_cond_check(cond, &r, &s);
+  if (r == s)
+    return -1;
+  switch (b) {
+  case F1_BEQ:
+  case F1_BNE:
+    if (s == Z0)      EMIT(R5_SLTU_IMM(FC, r, 1));
+    else if (r == Z0) EMIT(R5_SLTU_IMM(FC, s, 1));
+    else { EMIT(R5_XOR_REG(FC, r, s)); EMIT(R5_SLTU_IMM(FC, FC, 1)); }
+    b = (b == F1_BEQ ? DCOND_LO : DCOND_HS);	// FC = (r == s)
+    break;
+  case F1_BLTU: EMIT(R5_SLTU_REG(FC, r, s)); b = DCOND_LO; break;
+  case F1_BGEU: EMIT(R5_SLTU_REG(FC, r, s)); b = DCOND_HS; break;
+  case F1_BLT:  EMIT(R5_SLT_REG(FC, r, s));  b = DCOND_LO; break;
+  case F1_BGE:  EMIT(R5_SLT_REG(FC, r, s));  b = DCOND_HS; break;
+  default: return -1;
+  }
+  emith_cmp_rs = emith_cmp_rt = -1;
+  return b;
 }
 
 static void emith_set_t_cond(int sr, int cond)
+{
+  if (emith_t_defer) {
+    int c = (emith_cmp_rs < 0 ? cond : emith_t_cond_to_fc(cond));
+    if (c >= 0) {
+      tcond = c;
+      return;
+    }
+  }
+  emith_bic_r_imm(sr, T);
+  emith_set_t_cond_sr(sr, cond);
+}
+
+// SR.T (cleared before) |= cond
+static void emith_set_t_cond_sr(int sr, int cond)
 {
   int b, r, s;
   u8 *ptr;
@@ -1756,14 +1804,23 @@ static void emith_set_t_cond(int sr, int cond)
   EMIT_PTR(ptr, R5_BCOND(b, r, s, val & 0x00001fff));
 }
 
-#define emith_get_t_cond()      -1
+#define emith_get_t_cond()      tcond
 
-#define emith_sync_t(sr)	((void)sr)
+static void emith_sync_t(int sr)
+{
+  if (tcond >= 0) {
+    int cond = tcond;
+    tcond = -1;
+    emith_bic_r_imm(sr, T);
+    emith_set_t_cond_sr(sr, cond);
+  }
+}
 
-#define emith_invalidate_t()
+#define emith_invalidate_t()	(tcond = -1)
 
 static void emith_set_t(int sr, int val)
 {
+  tcond = -1;
   if (val) 
     emith_or_r_imm(sr, T);
   else
@@ -1772,6 +1829,8 @@ static void emith_set_t(int sr, int val)
 
 static int emith_tst_t(int sr, int tf)
 {
+  if (tcond >= 0)
+    return tf ? tcond : emith_invert_cond(tcond);
   emith_tst_r_imm(sr, T);
   return tf ? DCOND_NE: DCOND_EQ;
 }

@@ -3246,6 +3246,23 @@ static void emit_branch_linkage_code(SH2 *sh2, struct block_desc *block, int tca
   }
 }
 
+// T of a compare may be left pending (in the emulated flags) for a
+// conditional branch right after it, if the backend can (emith_t_defer): the
+// branch then tests the condition directly and sets T in SR on each path.
+// Only for BT/BF without a delay slot, so that no other insn comes between,
+// and not for a compare in a delay slot (its branch is emitted after it).
+#ifdef __riscv
+#define emith_set_t_cond_bcc(sr, cond) do { \
+  emith_t_defer = !(op_flags[i] & OF_DELAY_OP) && \
+    pc < end_pc && OP_ISBRACND(opd[1].op) && \
+    !(pc + 2 < end_pc && (op_flags[i+2] & OF_DELAY_OP)); \
+  emith_set_t_cond(sr, cond); \
+  emith_t_defer = 0; \
+} while (0)
+#else
+#define emith_set_t_cond_bcc(sr, cond) emith_set_t_cond(sr, cond)
+#endif
+
 #define DELAY_SAVE_T(sr) { \
   int t_ = rcache_get_tmp(); \
   emith_bic_r_imm(sr, T_save); \
@@ -4180,7 +4197,7 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
         tmp3 = rcache_get_reg(GET_Rm(), RC_GR_READ, NULL);
         emith_clr_t_cond(sr);
         emith_tst_r_r(tmp2, tmp3);
-        emith_set_t_cond(sr, DCOND_EQ);
+        emith_set_t_cond_bcc(sr, DCOND_EQ);
         goto end_op;
       case 0x09: // AND Rm,Rn           0010nnnnmmmm1001
         if (GET_Rm() != GET_Rn()) {
@@ -4297,7 +4314,7 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
         }
         emith_clr_t_cond(sr);
         emith_cmp_r_r(tmp2, tmp3);
-        emith_set_t_cond(sr, tmp);
+        emith_set_t_cond_bcc(sr, tmp);
         goto end_op;
       case 0x04: // DIV1    Rm,Rn       0011nnnnmmmm0100
         // Q1 = carry(Rn = (Rn << 1) | T)
@@ -4451,7 +4468,7 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
           emith_clr_t_cond(sr);
           EMITH_HINT_COND(DCOND_EQ);
           emith_subf_r_r_imm(tmp, tmp2, 1);
-          emith_set_t_cond(sr, DCOND_EQ);
+          emith_set_t_cond_bcc(sr, DCOND_EQ);
           emith_or_r_imm(sr, SH2_NO_POLLING);
           goto end_op;
         }
@@ -4485,7 +4502,7 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
           sr  = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
           emith_clr_t_cond(sr);
           emith_cmp_r_imm(tmp, 0);
-          emith_set_t_cond(sr, DCOND_GE);
+          emith_set_t_cond_bcc(sr, DCOND_GE);
           goto end_op;
         }
         goto default_;
@@ -4575,7 +4592,7 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
           sr  = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
           emith_clr_t_cond(sr);
           emith_cmp_r_imm(tmp, 0);
-          emith_set_t_cond(sr, DCOND_GT);
+          emith_set_t_cond_bcc(sr, DCOND_GT);
           goto end_op;
         }
         goto default_;
@@ -4836,7 +4853,7 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
         sr   = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
         emith_clr_t_cond(sr);
         emith_cmp_r_imm(tmp2, (s8)(op & 0xff));
-        emith_set_t_cond(sr, DCOND_EQ);
+        emith_set_t_cond_bcc(sr, DCOND_EQ);
         goto end_op;
       }
       goto default_;
@@ -4866,7 +4883,7 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
         sr  = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
         emith_clr_t_cond(sr);
         emith_tst_r_imm(tmp, op & 0xff);
-        emith_set_t_cond(sr, DCOND_EQ);
+        emith_set_t_cond_bcc(sr, DCOND_EQ);
         goto end_op;
       case 0x0900: // AND #imm,R0           11001001iiiiiiii
         tmp = rcache_get_reg(SHR_R0, RC_GR_RMW, &tmp2);
@@ -4891,7 +4908,7 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
         sr  = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
         emith_clr_t_cond(sr);
         emith_tst_r_imm(tmp, op & 0xff);
-        emith_set_t_cond(sr, DCOND_EQ);
+        emith_set_t_cond_bcc(sr, DCOND_EQ);
         rcache_free_tmp(tmp);
         goto end_op;
       case 0x0d00: // AND.B #imm,@(R0,GBR)  11001101iiiiiiii
@@ -5268,6 +5285,30 @@ end_op:
   return block_entry_ptr;
 }
 
+#ifdef __riscv
+// most reads the helpers see are of SDRAM (0x06 and its cache-through mirror
+// 0x26, not the farther mirrors): read it before looking up the memory map,
+// with the map's masks (see p32x_sh2_mem_setup)
+static void emit_sdram_read_fast(int a, int t1, int t2, int size)
+{
+  emith_lsr(t2, a, 24);
+  emith_and_r_r_imm(t2, t2, 0xdf);
+  emith_cmp_r_imm(t2, 0x06);
+  EMITH_JMP_START(DCOND_NE);
+  emith_ctx_read_ptr(t1, offsetof(SH2, p_sdram));
+  emith_lsl(a, a, 14); // a & 0x3ffff
+  emith_lsr(a, a, 14);
+  emith_bic_r_imm(a, size == 2 ? 3 : 1);
+  if (size == 2) {
+    emith_read_r_r_r(RET_REG, t1, a);
+    emit_le_swap(RET_REG);
+  } else
+    emith_read16s_r_r_r(RET_REG, t1, a);
+  emith_ret();
+  EMITH_JMP_END(DCOND_NE);
+}
+#endif
+
 static void sh2_generate_utils(void)
 {
   int arg0, arg1, arg2, arg3, sr, tmp, tmp2;
@@ -5315,6 +5356,9 @@ static void sh2_generate_utils(void)
 
   // d = sh2_drc_read16(u32 a)
   sh2_drc_read16 = (void *)tcache_ptr;
+#ifdef __riscv
+  emit_sdram_read_fast(arg0, arg1, arg2, 1);
+#endif
   emith_ctx_read_ptr(arg1, offsetof(SH2, read16_map));
   EMITH_HINT_COND(DCOND_CS);
   emith_sh2_rcall(arg0, arg1, arg2, arg3);
@@ -5329,6 +5373,9 @@ static void sh2_generate_utils(void)
 
   // d = sh2_drc_read32(u32 a)
   sh2_drc_read32 = (void *)tcache_ptr;
+#ifdef __riscv
+  emit_sdram_read_fast(arg0, arg1, arg2, 2);
+#endif
   emith_ctx_read_ptr(arg1, offsetof(SH2, read32_map));
   EMITH_HINT_COND(DCOND_CS);
   emith_sh2_rcall(arg0, arg1, arg2, arg3);
