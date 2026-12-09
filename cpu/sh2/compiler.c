@@ -4245,6 +4245,13 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
         rcache_free_tmp(tmp);
         goto end_op;
       case 0x0d: // XTRCT  Rm,Rn        0010nnnnmmmm1101
+        if (GET_Rm() == GET_Rn()) {
+          // Rn,Rn swaps the halves (Rn may be read and written in place,
+          // then the shift below would clobber the Rm operand)
+          tmp = rcache_get_reg(GET_Rn(), RC_GR_RMW, &tmp3);
+          emith_ror(tmp, tmp3, 16);
+          goto end_op;
+        }
         tmp2 = rcache_get_reg(GET_Rm(), RC_GR_READ, NULL);
         tmp  = rcache_get_reg(GET_Rn(), RC_GR_RMW, &tmp3);
         emith_lsr(tmp, tmp3, 16);
