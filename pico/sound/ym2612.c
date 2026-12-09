@@ -1752,6 +1752,7 @@ int YM2612UpdateOne_(s32 *buffer, int length, int stereo, int is_buf_empty)
 	int active_chs = 0;
 	int flags = stereo ? 1:0;
 
+	PD_TRACE(PD_TR_FM);
 	// if !is_buf_empty, it means it has valid samples to mix with, else it may contain trash
 	if (is_buf_empty) memset32(buffer, 0, length<<stereo);
 
@@ -1807,6 +1808,7 @@ int YM2612UpdateOne_(s32 *buffer, int length, int stereo, int is_buf_empty)
 #undef	BIT_IF
 	chan_render_finish(buffer, length, active_chs);
 
+	PD_TRACE(PD_TR_FM_END);
 	return active_chs; // 1 if buffer updated
 }
 

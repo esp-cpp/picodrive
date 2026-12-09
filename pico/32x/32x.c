@@ -813,8 +813,12 @@ static void par_park_now(void)
   PAR_STAT(unsigned int pt0 = pd_stat_clock());
   PAR_SPIN_START();
   atomic_store_explicit(&par_park, 1, memory_order_seq_cst);
-  while (atomic_load_explicit(&par_running, memory_order_seq_cst))
-    PAR_SPIN_CHECK();
+  if (atomic_load_explicit(&par_running, memory_order_seq_cst)) {
+    PD_TRACE(PD_TR_PARK);
+    while (atomic_load_explicit(&par_running, memory_order_seq_cst))
+      PAR_SPIN_CHECK();
+    PD_TRACE(PD_TR_PARK_END);
+  }
   if (atomic_exchange_explicit(&par_m68k_wake, 0, memory_order_relaxed))
     SekSetStop(0);
   PAR_STAT(pd_stat_par[8] += pd_stat_clock() - pt0);
@@ -840,16 +844,20 @@ void p32x_par_catch_up(unsigned int m68k_now, unsigned int lag)
   p32x_par_release(m68k_now);
   if (CYCLES_GT(m68k_now - lag, atomic_load_explicit(&par_done, memory_order_acquire))) {
     PAR_SPIN_START();
+    PD_TRACE(PD_TR_CATCHUP);
     par_unpark();
     while (CYCLES_GT(m68k_now - lag, atomic_load_explicit(&par_done, memory_order_acquire)))
       PAR_SPIN_CHECK();
+    PD_TRACE(PD_TR_CATCHUP_END);
   }
   if (queued && atomic_load_explicit(&par_wq_rd, memory_order_acquire) != wr) {
     // (written where they already were: applied at their next run)
     PAR_SPIN_START();
+    PD_TRACE(PD_TR_CATCHUP);
     par_unpark();
     while (atomic_load_explicit(&par_wq_rd, memory_order_acquire) != wr)
       PAR_SPIN_CHECK();
+    PD_TRACE(PD_TR_CATCHUP_END);
   }
   PAR_STAT(pd_stat_par[9] += pd_stat_clock() - ct0);
 }
@@ -996,6 +1004,7 @@ int p32x_par_work(void)
     atomic_store_explicit(&par_running, 0, memory_order_release);
     return 0;
   }
+  PD_TRACE(PD_TR_SH2_IDLE_END); // (the SH-2 thread's work: from here)
   p32x_par_target = req;
   req = sync_sh2s_normal(req);
   p32x_timer_do(&msh2, req);
@@ -1003,6 +1012,7 @@ int p32x_par_work(void)
   par_wq_apply(req);
   atomic_store_explicit(&par_done, req, memory_order_release);
   atomic_store_explicit(&par_running, 0, memory_order_release);
+  PD_TRACE(PD_TR_SH2_IDLE);
   return 1;
 }
 

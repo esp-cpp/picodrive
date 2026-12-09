@@ -1362,6 +1362,17 @@ void pevt_dump(void);
 } // End of extern "C"
 #endif
 
+// (profile builds) timeline events for the platform to timestamp
+enum { PD_TR_CATCHUP = 1, PD_TR_CATCHUP_END, PD_TR_COMPOSE, PD_TR_COMPOSE_END,
+       PD_TR_FM, PD_TR_FM_END, PD_TR_SH2_IDLE, PD_TR_SH2_IDLE_END, PD_TR_FRAME,
+       PD_TR_PARK, PD_TR_PARK_END };
+#ifdef PD_SH2_STATS
+void pd_trace(int ev);
+#define PD_TRACE(ev) pd_trace(ev)
+#else
+#define PD_TRACE(ev) ((void)0)
+#endif
+
 #endif // PICO_INTERNAL_INCLUDED
 
 // vim:shiftwidth=2:ts=2:expandtab

@@ -321,6 +321,7 @@ static const do_loop_func do_loop_rl_f[] = { do_loop_rl, do_loop_rl_h32, do_loop
 void PicoDraw32xLayer(int offs, int lines, int md_bg)
 {
   int have_scan = PicoScan32xBegin != NULL && PicoScan32xEnd != NULL;
+  PD_TRACE(PD_TR_COMPOSE);
   const do_loop_func *do_loop;
   unsigned short *dram;
   int lines_sft_offs;
@@ -380,6 +381,7 @@ do_it:
   if (DrawLineDest32x == Pico.est.DrawLineDest)
     Pico.est.DrawLineDest = (char *)Pico.est.DrawLineDest + lines * DrawLineDestIncrement32x;
   DrawLineDest32x = Pico.est.DrawLineDest;
+  PD_TRACE(PD_TR_COMPOSE_END);
 }
 
 // mostly unused, games tend to keep 32X layer on
