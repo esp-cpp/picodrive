@@ -1090,12 +1090,16 @@ void p32x_par_stop(void)
 
 void PicoFrame32x(void)
 {
-  int offs = (240-rendlines)>>1;
+  int offs;
 
   if (PicoIn.AHW & PAHW_MCD)
     pcd_prepare_frame();
 
   PicoFrameStart();
+  // (PicoFrameStart() sets rendlines: before it, the first frame after a
+  // state load would start the 32X layer at a stale offset, far past the
+  // end of the frame)
+  offs = (240-rendlines)>>1;
   Pico32x.sync_line = 0;
   if (Pico32xDrawMode != PDM32X_BOTH)
     Pico.est.rendstatus |= PDRAW_SYNC_NEEDED;
