@@ -195,6 +195,16 @@ UINT16 ym_tl_tab2[13*TL_RES_LEN];
 /* sin waveform table in 'decibel' scale (use only period/4 values) */
 static UINT16 ym_sin_tab[256];
 
+#ifdef YM2612_SMALL_TL
+/* ym_tl_tab[sin | (env<<7)] is ym_tl_tab2[(env<<2) + ym_sin_tab[sin]] (0
+   beyond its end): 2 lookups in ~10 KB instead of one in the 213 KB table,
+   for platforms whose caches don't hold that */
+static UINT16 ym_tl_tab3[13*TL_RES_LEN + 4096];
+#define YM_TL(sin, env) ym_tl_tab3[((env)<<2) + ym_sin_tab[sin]]
+#else
+#define YM_TL(sin, env) ym_tl_tab[(sin) | ((env)<<7)]
+#endif
+
 static int ym_init_tab;
 
 /* sustain level table (3dB per step) */
@@ -706,7 +716,7 @@ static INLINE signed int op_calc(UINT32 phase, unsigned int env, signed int pm)
 	// if (env >= ENV_QUIET) // 384
 	//	return 0;
 
-	ret = ym_tl_tab[sin | (env<<7)];
+	ret = YM_TL(sin, env);
 
 	return neg ? -ret : ret;
 }
@@ -722,7 +732,7 @@ static INLINE signed int op_calc1(UINT32 phase, unsigned int env, signed int pm)
 	// if (env >= ENV_QUIET) // 384
 	//	return 0;
 
-	ret = ym_tl_tab[sin | (env<<7)];
+	ret = YM_TL(sin, env);
 
 	return neg ? -ret : ret;
 }
@@ -1467,8 +1477,10 @@ static void init_tables(void)
 
 	if (ym_init_tab) return;
 	ym_init_tab = 1;
+#ifndef YM2612_SMALL_TL
 	if (!ym_tl_tab)
 		ym_tl_tab = malloc(TL_TAB_LEN * sizeof(*ym_tl_tab));
+#endif
 	if (!lfo_pm_table)
 		lfo_pm_table = malloc(128*8*32 * sizeof(*lfo_pm_table));
 
@@ -1523,6 +1535,13 @@ static void init_tables(void)
 		}
 	}
 
+#ifdef YM2612_SMALL_TL
+	for (x=0; x < 256; x++)
+		if ((2*13*TL_RES_LEN/8 - 2) * 4 + ym_sin_tab[x] >= sizeof(ym_tl_tab3)/sizeof(ym_tl_tab3[0]))
+			elprintf(EL_STATUS|EL_ANOMALY, "ym2612: ym_tl_tab3 too short");
+	for (x=0; x < sizeof(ym_tl_tab3)/sizeof(ym_tl_tab3[0]); x++)
+		ym_tl_tab3[x] = x < 13*TL_RES_LEN ? ym_tl_tab2[x] : 0;
+#else
 	for (x=0; x < 256; x++)
 	{
 		int sin = ym_sin_tab[ x ];
@@ -1535,6 +1554,7 @@ static void init_tables(void)
 			else ym_tl_tab[(y<<7) | x] = ym_tl_tab2[p];
 		}
 	}
+#endif
 
 
 	/* build LFO PM modulation table */

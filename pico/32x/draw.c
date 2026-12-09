@@ -311,6 +311,109 @@ make_do_loop(_scan, PICOSCAN_PRE, PICOSCAN_POST, )
 make_do_loop(_scan_h32, PICOSCAN_PRE, PICOSCAN_POST, MD_LAYER_CODE_H32)
 make_do_loop(_scan_md, PICOSCAN_PRE, PICOSCAN_POST, MD_LAYER_CODE)
 
+#if !defined(_ASM_32X_DRAW) && CPU_IS_LE
+// packed pixels merged with the MD layer (8 bit modes), 2 pixels a step: the
+// 32X pixels of a step are one halfword when the line starts at an even
+// address (the first pixel in its high byte), as are the MD layer's two
+static void do_line_pp_md2(unsigned short *dst, const unsigned char *p32x,
+    const unsigned char *pmd, const unsigned short *pal,
+    const unsigned short *palmd, int mdbg)
+{
+  const unsigned bg2 = mdbg | (mdbg << 8);
+  int i;
+
+  for (i = 0; i < 320; i += 2) {
+    unsigned w = *(const unsigned short *)(p32x + i);
+    unsigned m = *(const unsigned short *)(pmd + i);
+    unsigned t0 = pal[w >> 8], t1 = pal[w & 0xff];
+    if ((m & 0x3f3f) != bg2) {
+      if ((m & 0x3f) != mdbg && !(t0 & PXPRIO))
+        t0 = palmd[m & 0xff];
+      if (((m >> 8) & 0x3f) != mdbg && !(t1 & PXPRIO))
+        t1 = palmd[m >> 8];
+    }
+    dst[i] = t0;
+    dst[i + 1] = t1;
+  }
+}
+
+// ... 4 pixels a step when the line starts at a 4 byte boundary: the palette
+// offsets (2 * pixel) right out of the word, the pixels' bytes swapped in
+// each halfword
+static void do_line_pp_md4(unsigned short *dst, const unsigned char *p32x,
+    const unsigned char *pmd, const unsigned short *pal,
+    const unsigned short *palmd, int mdbg)
+{
+  const unsigned bg4 = mdbg * 0x01010101u;
+  const unsigned char *pb = (const unsigned char *)pal;
+  int i;
+
+  for (i = 0; i < 320; i += 4) {
+    unsigned w = *(const unsigned *)(p32x + i);
+    unsigned m = *(const unsigned *)(pmd + i);
+    unsigned t0 = *(const unsigned short *)(pb + ((w >> 7) & 0x1fe));
+    unsigned t1 = *(const unsigned short *)(pb + ((w << 1) & 0x1fe));
+    unsigned t2 = *(const unsigned short *)(pb + ((w >> 23) & 0x1fe));
+    unsigned t3 = *(const unsigned short *)(pb + ((w >> 15) & 0x1fe));
+    if ((m & 0x3f3f3f3f) != bg4) {
+      // none of the 4 MD pixels background and none of the 32X ones in
+      // front (the MD layer's opaque parts): all 4 from the MD layer
+      unsigned x = (m & 0x3f3f3f3f) ^ bg4;
+      if (!((x - 0x01010101) & ~x & 0x80808080) && !((t0|t1|t2|t3) & PXPRIO)) {
+        const unsigned char *pm = (const unsigned char *)palmd;
+        t0 = *(const unsigned short *)(pm + ((m << 1) & 0x1fe));
+        t1 = *(const unsigned short *)(pm + ((m >> 7) & 0x1fe));
+        t2 = *(const unsigned short *)(pm + ((m >> 15) & 0x1fe));
+        t3 = *(const unsigned short *)(pm + ((m >> 23) & 0x1fe));
+        goto store;
+      }
+      if ((m & 0x3f) != mdbg && !(t0 & PXPRIO))
+        t0 = palmd[m & 0xff];
+      if (((m >> 8) & 0x3f) != mdbg && !(t1 & PXPRIO))
+        t1 = palmd[(m >> 8) & 0xff];
+      if (((m >> 16) & 0x3f) != mdbg && !(t2 & PXPRIO))
+        t2 = palmd[(m >> 16) & 0xff];
+      if (((m >> 24) & 0x3f) != mdbg && !(t3 & PXPRIO))
+        t3 = palmd[m >> 24];
+    }
+store:
+    *(unsigned *)(dst + i) = t0 | (t1 << 16);
+    *(unsigned *)(dst + i + 2) = t2 | (t3 << 16);
+  }
+}
+
+static void do_loop_pp_md_fast(unsigned short *dst,
+    unsigned short *dram, unsigned lines_sft_offs, int mdbg)
+{
+  unsigned short *pal = Pico32xMem->pal_native;
+  unsigned char  *pmd = Pico.est.Draw2FB +
+                          328 * (lines_sft_offs & 0xff) + 8;
+  unsigned short *palmd = Pico.est.HighPal;
+  unsigned char  *p32x;
+  unsigned short loffs;
+  int lines = (lines_sft_offs >> 16) & 0xff;
+  int h32 = (lines_sft_offs & (2<<8)) ? H32_OFFSET : 0;
+  int l;
+  if (lines_sft_offs & (4<<8)) pmd += h32, h32 = 0;
+  for (l = 0; l < lines; l++, pmd += 8) {
+    loffs = dram[l + (lines_sft_offs >> 24)];
+    p32x = (u8 *)(dram + loffs) - h32;
+    if ((u8)(loffs+1))
+      p32x += (lines_sft_offs >> 8) & 1;
+    if (!(((uintptr_t)p32x | (uintptr_t)dst) & 3)) {
+      do_line_pp_md4(dst, p32x, pmd, pal, palmd, mdbg);
+      dst += 320, pmd += 320;
+    } else if (!((uintptr_t)p32x & 1)) {
+      do_line_pp_md2(dst, p32x, pmd, pal, palmd, mdbg);
+      dst += 320, pmd += 320;
+    } else
+      do_line_pp(dst, p32x, pmd, MD_LAYER_CODE);
+    dst += DrawLineDestIncrement32x/2 - 320;
+  }
+}
+#define do_loop_pp_md do_loop_pp_md_fast
+#endif
+
 typedef void (*do_loop_func)(unsigned short *dst, unsigned short *dram, unsigned lines, int mdbg);
 enum { DO_LOOP, DO_LOOP_H32, DO_LOOP_MD, DO_LOOP_SCAN, DO_LOOP_H32_SCAN, DO_LOOP_MD_SCAN };
 
