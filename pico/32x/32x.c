@@ -1062,7 +1062,8 @@ void p32x_par_stop(void)
     return;
   p32x_par_barrier(SekCyclesDone());
   p32x_par_on = 0;
-  atomic_store(&par_park, 0);
+  // (parked until p32x_par_start(): the barrier let them run ahead of now,
+  // which they would go on to do beside the 68k thread, now the 32X's owner)
 }
 
 #endif

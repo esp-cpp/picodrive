@@ -54,12 +54,21 @@ static void convert_pal555(int invert_prio)
   if (invert_prio)
     inv = 0x80008000;
 
+#ifdef P32X_SH2_THREAD
+  // cleared before the entries are read: an SH-2 palette write meanwhile
+  // (they run on while this frame is drawn) leaves it set for the next one
+  // instead of getting lost (see P32X_PAL_DIRTY)
+  __atomic_store_n(&Pico32x.dirty_pal, 0, __ATOMIC_RELAXED);
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
   for (i = 0x100/2; i > 0; i--, ps++, pd++) {
     u32 t = *ps ^ inv;
     *pd = PXCONV(t);
   }
 
+#ifndef P32X_SH2_THREAD
   Pico32x.dirty_pal = 0;
+#endif
 }
 
 // direct color mode
@@ -400,10 +409,10 @@ static void do_loop_pp_md_fast(unsigned short *dst,
     p32x = (u8 *)(dram + loffs) - h32;
     if ((u8)(loffs+1))
       p32x += (lines_sft_offs >> 8) & 1;
-    if (!(((uintptr_t)p32x | (uintptr_t)dst) & 3)) {
+    if (!(((uintptr_t)p32x | (uintptr_t)dst | (uintptr_t)pmd) & 3)) {
       do_line_pp_md4(dst, p32x, pmd, pal, palmd, mdbg);
       dst += 320, pmd += 320;
-    } else if (!((uintptr_t)p32x & 1)) {
+    } else if (!(((uintptr_t)p32x | (uintptr_t)pmd) & 1)) {
       do_line_pp_md2(dst, p32x, pmd, pal, palmd, mdbg);
       dst += 320, pmd += 320;
     } else

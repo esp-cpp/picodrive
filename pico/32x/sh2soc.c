@@ -228,8 +228,14 @@ void p32x_timer_do(SH2 *sh2, unsigned int now)
 
   // WDT timer
   if (PREG8(sh2->peri_regs, 0x80) & 0x20) { // TME
-    unsigned int cycles = (now - timer_last_cycle[i]) * 3;
+    unsigned int cycles;
     int cnt;
+
+    // (counted up to a later time already: an SH-2 that ran past now read
+    // WTCNT; going back would add (now - last) * 3 wrapped around)
+    if (CYCLES_GT(timer_last_cycle[i], now))
+      return;
+    cycles = (now - timer_last_cycle[i]) * 3;
 
     cycles += Pico32x.wdt_cycle[i];
     cnt = (cycles >> timer_tick_shift[i]);

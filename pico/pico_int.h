@@ -1142,6 +1142,10 @@ void plat_sh2_thread_kick(void);
 // Pico32x.emu_flags is changed from both threads
 #define P32X_FLAGS_SET(f) __atomic_fetch_or(&Pico32x.emu_flags, (f), __ATOMIC_RELAXED)
 #define P32X_FLAGS_CLR(f) __atomic_fetch_and(&Pico32x.emu_flags, ~(unsigned)(f), __ATOMIC_RELAXED)
+// a palette write: the entry before the flag, for the 68k thread converting
+// the palette while the SH-2s run on (see convert_pal555)
+#define P32X_PAL_DIRTY() do { __atomic_thread_fence(__ATOMIC_RELEASE); \
+  __atomic_store_n(&Pico32x.dirty_pal, 1, __ATOMIC_RELAXED); } while (0)
 // the 68k's comm reads and the interrupt register: the SH-2s near its time
 // but not stopped (they are what it polls; the poll fifo has a lock of its own)
 void p32x_par_catch_up(unsigned int m68k_now, unsigned int lag);
@@ -1160,6 +1164,7 @@ void p32x_par_apply_write(u32 a, u32 d, unsigned int m68k_cycles);
 #define P32X_SH2_M68K_NOW() SekCyclesDone()
 #define P32X_FLAGS_SET(f) (Pico32x.emu_flags |= (f))
 #define P32X_FLAGS_CLR(f) (Pico32x.emu_flags &= ~(f))
+#define P32X_PAL_DIRTY() (Pico32x.dirty_pal = 1)
 #endif
 void p32x_sync_other_sh2(SH2 *sh2, unsigned int m68k_target);
 void p32x_update_irls(SH2 *active_sh2, unsigned int m68k_cycles);

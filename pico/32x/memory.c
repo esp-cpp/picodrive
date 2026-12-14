@@ -66,11 +66,25 @@ static struct {
   int cnt;
 } m68k_poll;
 
+#ifdef P32X_SH2_THREAD
+// the 68k's poll state, from both threads: an SH-2 comm write either comes
+// before the 68k's read counts towards a poll (and resets it) or sees the poll
+// and ends it, never in between (the 68k stopped on the value it waits for)
+static volatile int m68k_poll_lock;
+#define M68K_POLL_LOCK() do { if (p32x_par_on) while (__atomic_exchange_n(&m68k_poll_lock, 1, __ATOMIC_ACQUIRE)) ; } while (0)
+#define M68K_POLL_UNLOCK() do { if (p32x_par_on) __atomic_store_n(&m68k_poll_lock, 0, __ATOMIC_RELEASE); } while (0)
+#else
+#define M68K_POLL_LOCK()
+#define M68K_POLL_UNLOCK()
+#endif
+
 static int m68k_poll_detect(u32 a, u32 cycles, u32 flags)
 {
   int ret = 0;
+  int match;
+  M68K_POLL_LOCK();
   // support polling on 2 addresses - seen in Wolfenstein
-  int match = (a - m68k_poll.addr1 <= 3 || a - m68k_poll.addr2 <= 3);
+  match = (a - m68k_poll.addr1 <= 3 || a - m68k_poll.addr2 <= 3);
 
   if (match && CYCLES_GT(64, cycles - m68k_poll.cycles) && !SekNotPolling)
   {
@@ -96,13 +110,16 @@ static int m68k_poll_detect(u32 a, u32 cycles, u32 flags)
     SekNotPolling = 0;
   }
   m68k_poll.cycles = cycles;
+  M68K_POLL_UNLOCK();
 
   return ret;
 }
 
 void p32x_m68k_poll_event(u32 a, u32 flags)
 {
-  int match = (a - m68k_poll.addr1 <= 3 || a - m68k_poll.addr2 <= 3);
+  int match;
+  M68K_POLL_LOCK();
+  match = (a - m68k_poll.addr1 <= 3 || a - m68k_poll.addr2 <= 3);
 
   if ((Pico32x.emu_flags & flags) && match) {
     elprintf(EL_32X, "m68k poll event a=%08x %02x -> %02x", a, Pico32x.emu_flags,
@@ -118,6 +135,7 @@ void p32x_m68k_poll_event(u32 a, u32 flags)
 
   if (!(Pico32x.emu_flags & (P32XF_68KCPOLL|P32XF_68KVPOLL)))
     m68k_poll.addr1 = m68k_poll.addr2 = m68k_poll.cnt = 0;
+  M68K_POLL_UNLOCK();
 }
 
 void NOINLINE p32x_sh2_poll_detect(u32 a, SH2 *sh2, u32 flags, int maxcnt)
@@ -744,7 +762,7 @@ static void p32x_vdp_write8(u32 a, u32 d, SH2 *sh2)
       // priority inversion is handled in palette
       if ((r[0] ^ d) & (P32XV_PRI|P32XV_Mx)) {
         Pico32xDrawSync(sh2);
-        Pico32x.dirty_pal = 1;
+        P32X_PAL_DIRTY();
       }
       r[0] = (r[0] & P32XV_nPAL) | (d & 0xff);
       break;
@@ -1232,7 +1250,7 @@ static void PicoWrite8_32x_on_(u32 a, u32 d)
       if (((u8 *)Pico32xMem->pal)[MEM_BE2(a & 0x1ff)] != d)
         Pico32xDrawSync(NULL);
       ((u8 *)Pico32xMem->pal)[MEM_BE2(a & 0x1ff)] = d;
-      Pico32x.dirty_pal = 1;
+      P32X_PAL_DIRTY();
       return;
     }
   }
@@ -1309,7 +1327,7 @@ static void PicoWrite16_32x_on_(u32 a, u32 d)
       if (Pico32xMem->pal[(a & 0x1ff) / 2] != d)
         Pico32xDrawSync(NULL);
       Pico32xMem->pal[(a & 0x1ff) / 2] = d;
-      Pico32x.dirty_pal = 1;
+      P32X_PAL_DIRTY();
       return;
     }
   }
@@ -1878,7 +1896,7 @@ static void REGPARM(3) sh2_write8_cs0(u32 a, u32 d, SH2 *sh2)
       if (((u8 *)Pico32xMem->pal)[MEM_BE2(a & 0x1ff)] != d)
         Pico32xDrawSync(sh2);
       ((u8 *)Pico32xMem->pal)[MEM_BE2(a & 0x1ff)] = d;
-      Pico32x.dirty_pal = 1;
+      P32X_PAL_DIRTY();
       goto out;
     }
   }
@@ -1954,7 +1972,7 @@ static void REGPARM(3) sh2_write16_cs0(u32 a, u32 d, SH2 *sh2)
       if (Pico32xMem->pal[(a & 0x1ff) / 2] != d)
         Pico32xDrawSync(sh2);
       Pico32xMem->pal[(a & 0x1ff) / 2] = d;
-      Pico32x.dirty_pal = 1;
+      P32X_PAL_DIRTY();
       goto out;
     }
   }
