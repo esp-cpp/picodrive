@@ -1099,6 +1099,7 @@ enum p32x_event {
 extern unsigned int p32x_event_times[P32X_EVENT_COUNT];
 #ifdef P32X_SH2_THREAD
 void p32x_par_post_event(enum p32x_event event, unsigned int m68k_now);
+void p32x_par_set_ahead(unsigned int m68k_cycles);
 #endif
 
 void Pico32xInit(void);

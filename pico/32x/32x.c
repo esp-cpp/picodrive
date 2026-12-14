@@ -763,6 +763,11 @@ static atomic_int par_m68k_wake;       // the SH-2s ended the 68k's polling
 #ifndef P32X_PAR_AHEAD
 #define P32X_PAR_AHEAD 244 // ... and may run ahead of the 68k: work for them
 #endif                     // while the 68k side renders, mixes, ...
+// (the platform may let them run further ahead, p32x_par_set_ahead(): faster
+// when the 68k side's frame-end work is long, but the 68k's writes and the
+// vblank then reach them up to that much late, and the 68k may see their
+// results that much early)
+static unsigned int par_ahead = P32X_PAR_AHEAD;
 #ifdef PD_SH2_STATS
 #include <stdlib.h>
 // a wait that never ends: abort, for a core dump with every thread's stack
@@ -792,7 +797,7 @@ void p32x_sync_sh2s(unsigned int m68k_target)
 // 68k thread: the SH-2s may run up to m68k_now (and a little beyond)
 void p32x_par_release(unsigned int m68k_now)
 {
-  m68k_now += P32X_PAR_AHEAD;
+  m68k_now += par_ahead;
   if (CYCLES_GT(m68k_now, atomic_load_explicit(&par_req, memory_order_relaxed))) {
     atomic_store_explicit(&par_req, m68k_now, memory_order_seq_cst);
     plat_sh2_thread_kick();
@@ -860,6 +865,12 @@ void p32x_par_catch_up(unsigned int m68k_now, unsigned int lag)
     PD_TRACE(PD_TR_CATCHUP_END);
   }
   PAR_STAT(pd_stat_par[9] += pd_stat_clock() - ct0);
+}
+
+// how far (m68k cycles) the SH-2s may run ahead of the 68k; 0: the default
+void p32x_par_set_ahead(unsigned int m68k_cycles)
+{
+  par_ahead = m68k_cycles ? m68k_cycles : P32X_PAR_AHEAD;
 }
 
 // 68k thread: the SH-2s at least at m68k_now (at most P32X_PAR_AHEAD
